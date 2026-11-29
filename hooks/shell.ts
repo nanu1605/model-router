@@ -8,8 +8,24 @@ export type Shell = 'bash' | 'pwsh'
 // `dynamic` marks a word the shell may turn into other text: a variable, a substitution, a glob
 // or a brace list. `bare` marks one it may also split into several words (an unquoted
 // expansion). `raw` is the word with its quoted characters blanked to \0.
-// `piped` marks a command that takes the output of the one before it through |.
-type Command = { words: string[]; quoted: boolean[]; dynamic: boolean[]; bare: boolean[]; raw: string[]; piped: boolean }
+// `pieces` splits each word at its plain $name and ${name} uses, so a value known for the name
+// can stand in, and `subs` holds the commands of its substitutions. `before` and `after` are
+// the operators around the command, and `depth` how many ( ) hold it. `piped` marks a command
+// that takes the output of the one before it through |.
+type Piece = { text: string; quoted: boolean; dynamic: boolean; name?: string }
+type Command = {
+  words: string[]
+  quoted: boolean[]
+  dynamic: boolean[]
+  bare: boolean[]
+  raw: string[]
+  pieces: Piece[][]
+  subs: Command[][]
+  before: string
+  after: string
+  depth: number
+  piped: boolean
+}
 
 // A brace list, a glob that may expand to a name starting with a dash (a [ globs only when a ]
 // closes it, so [ and [[ stay commands), or a tilde (~- is $OLDPWD, ~+ is $PWD, at the start
@@ -29,9 +45,24 @@ const grammar = (word: string, quoted: boolean | undefined, piped = false) =>
 // Collects words into commands; `undefined` from a reader below means "runs code we cannot see".
 const collector = (shell: Shell) => {
   const out: Command[] = []
-  const fresh = (piped = false): Command => ({ words: [], quoted: [], dynamic: [], bare: [], raw: [], piped })
+  let before = ''
+  let depth = 0
+  const fresh = (): Command => ({
+    words: [],
+    quoted: [],
+    dynamic: [],
+    bare: [],
+    raw: [],
+    pieces: [],
+    subs: [],
+    before,
+    after: '',
+    depth,
+    piped: before === '|' || before === '|&',
+  })
   let cmd = fresh()
-  const at = { word: '', raw: '', open: false, quoted: false, dynamic: false, bare: false }
+  const at = { word: '', raw: '', open: false, quoted: false, dynamic: false, bare: false, pieces: [] as Piece[] }
+  const clear = () => Object.assign(at, { word: '', raw: '', open: false, quoted: false, dynamic: false, bare: false, pieces: [] })
   const endWord = () => {
     if (at.open) {
       const expands = shell === 'bash' && bashExpands(at.raw, at.word)
@@ -40,37 +71,53 @@ const collector = (shell: Shell) => {
       cmd.quoted.push(at.quoted)
       cmd.dynamic.push(at.dynamic || expands)
       cmd.bare.push(at.bare || expands)
+      cmd.pieces.push(at.pieces)
     }
-    Object.assign(at, { word: '', raw: '', open: false, quoted: false, dynamic: false, bare: false })
+    clear()
   }
-  const endCommand = (piped = false) => {
+  // `step` enters or leaves a ( ) once the command before it ends. A newline after && || or |
+  // continues the list, so the operator before the next command stays.
+  const endCommand = (sep = '', step = 0) => {
     endWord()
-    if (cmd.words.length) out.push(cmd)
-    cmd = fresh(piped)
+    if (cmd.words.length) {
+      cmd.after = sep
+      out.push(cmd)
+      before = sep
+    } else if (sep !== '\n' || !/^(&&|\|\||\|&?)$/.test(before)) before = sep
+    depth += step
+    cmd = fresh()
   }
-  const add = (text: string, isQuoted = false, isDynamic = false) => {
+  const add = (text: string, isQuoted = false, isDynamic = false, name?: string) => {
     at.word += text
     at.raw += isQuoted ? '\0'.repeat(text.length) : text
     at.open = true
     at.quoted ||= isQuoted
     at.dynamic ||= isDynamic
     at.bare ||= isDynamic && !isQuoted
+    const last = at.pieces[at.pieces.length - 1]
+    if (name === undefined && last && last.name === undefined && last.quoted === isQuoted && last.dynamic === isDynamic) last.text += text
+    else at.pieces.push(name === undefined ? { text, quoted: isQuoted, dynamic: isDynamic } : { text, quoted: isQuoted, dynamic: true, name })
   }
   // A number just before `>` or `<` is the redirect's descriptor, not a word: in bash one that
   // fits an int (a longer one is an argument), in PowerShell a stream number or *.
   const dropDescriptor = () => {
     const descriptor = shell === 'bash' ? /^\d+$/.test(at.word) && Number(at.word) <= 2147483647 : /^[1-6*]$/.test(at.word)
-    if (at.open && !at.quoted && !at.dynamic && descriptor) Object.assign(at, { word: '', raw: '', open: false })
+    if (at.open && !at.quoted && !at.dynamic && descriptor) clear()
   }
   const isEmpty = () => cmd.words.length === 0 && !at.open
-  // Inside [[ ]], && || ( ) < > and newlines are its own operators, not the shell's.
-  const inTest = () => {
+  // The words so far, and the index of the first one past shell grammar (-1 for none).
+  const named = () => {
     const words = at.open ? [...cmd.words, at.word] : cmd.words
     const quoted = at.open ? [...cmd.quoted, at.quoted] : cmd.quoted
-    const k = words.findIndex((w, i) => !grammar(w, quoted[i], cmd.piped))
+    return { words, quoted, k: words.findIndex((w, i) => !grammar(w, quoted[i], cmd.piped)) }
+  }
+  // Inside [[ ]], && || ( ) < > and newlines are its own operators, not the shell's.
+  const inTest = () => {
+    const { words, quoted, k } = named()
     return k >= 0 && words[k] === '[[' && !quoted[k] && !words.some((w, i) => i > k && w === ']]' && !quoted[i])
   }
-  return { out, at, endWord, endCommand, add, dropDescriptor, isEmpty, inTest }
+  const nest = (commands: Command[]) => cmd.subs.push(commands)
+  return { out, at, clear, endWord, endCommand, add, nest, dropDescriptor, isEmpty, inTest, named }
 }
 
 // The word a redirect names, from `i`: its text, the index of its last character (-1 when it
@@ -135,7 +182,7 @@ const closeParen = (s: string, from: number): number => {
   let depth = 1
   for (let k = from; k < s.length; k++) {
     const ch = s[k]!
-    if (ch === '\\') k++
+    if (ch === '\\' || (ch === '$' && s[k + 1] === '$')) k++
     else if (ch === '$' && s[k + 1] === "'") {
       for (k += 2; k < s.length && s[k] !== "'"; k++) if (s[k] === '\\') k++
       if (k >= s.length) return -1
@@ -160,12 +207,13 @@ const closeParen = (s: string, from: number): number => {
   return -1
 }
 
-// A substitution's command, from just inside its `(`: the index of its `)`, or -1 when the
-// command may write, cannot be followed, or is arithmetic.
-const substitution = (s: string, from: number): number => {
-  if (s[from] === '(') return -1
-  const end = closeParen(s, from)
-  return end < 0 || mayWrite(s.slice(from, end), 'bash') ? -1 : end
+// A substitution's command, from just inside its `(`: the index of its `)` and the commands in
+// it, read later with the values known where it stands. -1 when it cannot be followed or is
+// arithmetic.
+const substitution = (s: string, from: number): [number, Command[]] => {
+  const end = s[from] === '(' ? -1 : closeParen(s, from)
+  const commands = end < 0 ? undefined : bashCommands(s.slice(from, end))
+  return commands ? [end, commands] : [-1, []]
 }
 
 // ${...} forms that only read a variable: no subscript but [@] or [*], no offset (arithmetic),
@@ -180,7 +228,65 @@ const parameter = (s: string, at: number): number => {
 // A `$` that starts an expansion rather than standing for itself.
 const expands = (next: string | undefined) => /[\w@*#?$!\-]/.test(next ?? '')
 
-const bashCommands = (s: string): Command[] | undefined => {
+// bash drops a backslash and the newline after it before it reads words, so $\<newline>x is $x;
+// not inside single quotes, $'...' or a comment. A substitution is joined as the parser cuts it
+// out. Refused: a comment that ends so, as a # this takes for one may be inside ${x/ #/}, and
+// a $ before one, which may open $'...' where this saw '...'. The parser refuses any it finds
+// left outside quotes.
+const joinLines = (s: string): string | undefined => {
+  let out = ''
+  // A substitution from its $, < or > at i: its joined text and the index of its ).
+  const nested = (i: number): [string, number] | undefined => {
+    const end = closeParen(s, i + 2)
+    const inner = end < 0 ? undefined : joinLines(s.slice(i + 2, end))
+    return inner === undefined ? undefined : [`${s[i]}(${inner})`, end]
+  }
+  const split = (i: number) => s[i] === '$' && s[i + 1] === '\\' && s[i + 2] === '\n'
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!
+    if (split(i)) return undefined
+    if (ch === '$' && s[i + 1] === '$') out += s[i] + s[++i]!
+    else if ('$<>'.includes(ch) && s[i + 1] === '(') {
+      const sub = nested(i)
+      if (!sub) return undefined
+      out += sub[0]
+      i = sub[1]
+    } else if (ch === "'" || (ch === '$' && s[i + 1] === "'")) {
+      let j = ch === '$' ? i + 2 : i + 1
+      for (; j < s.length && s[j] !== "'"; j++) if (ch === '$' && s[j] === '\\') j++
+      out += s.slice(i, j + 1)
+      i = j
+    } else if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(s[i - 1]!))) {
+      const end = s.indexOf('\n', i)
+      if (s[end - 1] === '\\') return undefined
+      out += end < 0 ? s.slice(i) : s.slice(i, end + 1)
+      i = end < 0 ? s.length : end
+    } else if (ch === '"') {
+      let j = i + 1
+      out += ch
+      for (; j < s.length && s[j] !== '"'; j++) {
+        if (split(j)) return undefined
+        if (s[j] === '$' && s[j + 1] === '(') {
+          const sub = nested(j)
+          if (!sub) return undefined
+          out += sub[0]
+          j = sub[1]
+        } else if (s[j] === '\\' && s[j + 1] === '\n') j++
+        else if (s[j] === '\\') out += s[j]! + (s[++j] ?? '')
+        else out += s[j]
+      }
+      out += s[j] ?? ''
+      i = j
+    } else if (ch === '\\' && s[i + 1] === '\n') i++
+    else if (ch === '\\') out += ch + (s[++i] ?? '')
+    else out += ch
+  }
+  return out
+}
+
+const bashCommands = (input: string): Command[] | undefined => {
+  const s = joinLines(input)
+  if (s === undefined) return undefined
   const c = collector('bash')
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!
@@ -197,7 +303,9 @@ const bashCommands = (s: string): Command[] | undefined => {
       continue
     }
     if (ch === '\\') {
-      if (next !== '\n') c.add(next ?? '', true)
+      // joinLines takes out every one it sees as bash does: one left means it saw otherwise.
+      if (next === '\n') return undefined
+      c.add(next ?? '', true)
       i++
     } else if (ch === "'") {
       const j = s.indexOf("'", i + 1)
@@ -214,27 +322,43 @@ const bashCommands = (s: string): Command[] | undefined => {
       i = j
     } else if (ch === '"' || (ch === '$' && next === '"')) {
       // A $"..." string is translated, so it may become other text.
-      let j = ch === '$' ? i + 2 : i + 1
+      const translated = ch === '$'
+      let j = translated ? i + 2 : i + 1
       let text = ''
-      let dynamic = ch === '$'
+      let dynamic = translated
+      // Ends the text so far at a plain use of `name`, written as `ref`.
+      const use = (name: string, ref: string) => {
+        c.add(text, true, dynamic)
+        c.add(ref, true, true, name)
+        text = ''
+        dynamic = false
+      }
       for (; j < s.length && s[j] !== '"'; j++) {
         const d = s[j]!
         if (d === '`') return undefined
         if (d === '\\') {
-          if (/[$`"\\\n]/.test(s[j + 1] ?? '')) {
-            j++
-            if (s[j] !== '\n') text += s[j]
-          } else text += d
+          if (s[j + 1] === '\n') return undefined
+          if (/[$`"\\]/.test(s[j + 1] ?? '')) text += s[++j]
+          else text += d
         } else if (d === '$' && s[j + 1] === '(') {
-          j = substitution(s, j + 2)
-          if (j < 0) return undefined
+          const [end, inner] = substitution(s, j + 2)
+          if (end < 0) return undefined
+          c.nest(inner)
+          j = end
           dynamic = true
         } else if (d === '$' && s[j + 1] === '{') {
-          j = parameter(s, j)
-          if (j < 0) return undefined
-          dynamic = true
+          const end = parameter(s, j)
+          if (end < 0) return undefined
+          const name = /^\$\{([A-Za-z_]\w*)\}$/.exec(s.slice(j, end + 1))?.[1]
+          if (name && !translated) use(name, '')
+          else dynamic = true
+          j = end
         } else if (d === '$' && s[j + 1] === '[') {
           return undefined
+        } else if (d === '$' && /[A-Za-z_]/.test(s[j + 1] ?? '') && !translated) {
+          const name = /^[A-Za-z_]\w*/.exec(s.slice(j + 1))![0]
+          use(name, `$${name}`)
+          j += name.length
         } else {
           if (d === '$' && expands(s[j + 1])) dynamic = true
           text += d
@@ -245,15 +369,26 @@ const bashCommands = (s: string): Command[] | undefined => {
       i = j
     } else if ((ch === '$' || ch === '<') && next === '(') {
       // A substitution, or a process substitution read as a file: a word we cannot see.
-      i = substitution(s, i + 2)
-      if (i < 0) return undefined
+      const [end, inner] = substitution(s, i + 2)
+      if (end < 0) return undefined
+      c.nest(inner)
+      i = end
       c.add('', false, true)
     } else if (ch === '$' && next === '{') {
-      i = parameter(s, i)
-      if (i < 0) return undefined
-      c.add('', false, true)
+      const end = parameter(s, i)
+      if (end < 0) return undefined
+      c.add('', false, true, /^\$\{([A-Za-z_]\w*)\}$/.exec(s.slice(i, end + 1))?.[1])
+      i = end
     } else if (ch === '`' || (ch === '>' && next === '(') || (ch === '$' && next === '[')) {
       return undefined
+    } else if (ch === '$' && /[A-Za-z_]/.test(next ?? '')) {
+      const name = /^[A-Za-z_]\w*/.exec(s.slice(i + 1))![0]
+      c.add(`$${name}`, false, true, name)
+      i += name.length
+    } else if (ch === '$' && next === '$') {
+      // $$ is the shell's pid, so a quote after it opens a plain '...', not $'...'.
+      c.add('$$', false, true)
+      i++
     } else if (ch === '$') {
       c.add(ch, false, expands(next))
     } else if (ch === '#' && !c.at.open) {
@@ -262,12 +397,14 @@ const bashCommands = (s: string): Command[] | undefined => {
       c.endWord()
     } else if (ch === '(' && next === '(') {
       return undefined // (( )) and for (( )) evaluate arithmetic
-    } else if (ch === '(' && c.at.open && /=$/.test(c.at.raw)) {
-      return undefined // x=( ) assigns an array, its [subscripts] as arithmetic
+    } else if (ch === '(' && c.named().k >= 0) {
+      // A command name before ( defines a function, whose body runs at each call with the values
+      // it has then, not where it is read; x=( ) assigns an array, its [subscripts] arithmetic.
+      return undefined
     } else if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') {
-      c.endCommand()
+      c.endCommand(ch, ch === '(' ? 1 : ch === ')' ? -1 : 0)
     } else if (ch === '|') {
-      c.endCommand(next !== '|')
+      c.endCommand(next === '|' || next === '&' ? ch + next : ch)
       if (next === '|' || next === '&') i++
     } else if (ch === '&' && next === '>') {
       c.endWord()
@@ -276,7 +413,7 @@ const bashCommands = (s: string): Command[] | undefined => {
       i = redirect(s, i + 1, 'bash')
       if (i < 0) return undefined
     } else if (ch === '&') {
-      c.endCommand()
+      c.endCommand(next === '&' ? '&&' : '&')
       if (next === '&') i++
     } else if ((ch === '>' || ch === '<') && c.at.open && /^\{.*\}$/.test(c.at.raw)) {
       return undefined // {name}> stores a descriptor in name, and a[x] there is arithmetic
@@ -386,22 +523,22 @@ const pwshCommands = (input: string): Command[] | undefined => {
       c.endWord()
     } else if (ch === '(') {
       if (c.at.open && !PS_OPENS.test(c.at.word)) return undefined
-      if (c.at.open && (c.at.word === '$' || c.at.word === '@')) Object.assign(c.at, { word: '', raw: '', open: false, dynamic: false, bare: false })
+      if (c.at.open && (c.at.word === '$' || c.at.word === '@')) c.clear()
       // Its output is an argument of the command it sits in, whose text we cannot see.
       if (!c.isEmpty()) {
         c.endWord()
         c.add('', false, true)
       }
-      c.endCommand()
+      c.endCommand(ch)
     } else if (ch === '\n' || ch === ';' || ch === ')' || ch === '{' || ch === '}') {
-      c.endCommand()
+      c.endCommand(ch)
     } else if (ch === '|') {
-      c.endCommand(next !== '|')
+      c.endCommand(next === '|' ? '||' : '|')
       if (next === '|') i++
     } else if (ch === '&') {
       // && chains; a lone & calls whatever follows it, or runs the line as a background job.
       if (next !== '&') return undefined
-      c.endCommand()
+      c.endCommand('&&')
       i++
     } else if (ch === '>') {
       c.dropDescriptor()
@@ -439,24 +576,42 @@ const SAFE_ENV = /^(LANG|LANGUAGE|LC_\w+|NO_COLOR|FORCE_COLOR|CLICOLOR\w*|TERM|T
 const safeAssignments = (args: string[]) =>
   args.every(a => !/^[A-Za-z_]\w*=/.test(a) || SAFE_ENV.test(a.slice(0, a.indexOf('='))))
 
-// Variables the shell itself acts on (PS4 runs code under set -x, IFS splits words, RANDOM and
-// the other integers evaluate what is assigned, OLDPWD and PWD are what ~- and ~+ give), and
-// those a reader takes its config or a command from, if they are already exported.
+// Variables the shell itself acts on or sets (PS4 runs code under set -x, IFS splits words,
+// RANDOM and the other integers evaluate what is assigned, OLDPWD and PWD are what ~- and ~+
+// give, $_ is the last argument of the command before), and those a reader takes its config or
+// a command from, if they are already exported. Windows names its own (curl, git and gh find
+// their config through APPDATA or USERPROFILE) in any case.
+const WINDOWS_VARS = /^(APPDATA|LOCALAPPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PROGRAM\w*|COMMONPROGRAM\w*|ALLUSERSPROFILE|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|MSYS\w*|CYGWIN)$/i
 const SPECIAL_VARS =
-  /^(RANDOM|SRANDOM|SECONDS|LINENO|EPOCH\w*|EUID|UID|PPID|OLDPWD|PWD|DIRSTACK|GROUPS|FUNCNAME|BASH\w*|SHELLOPTS|ENV|IFS|PATH|CDPATH|GLOBIGNORE|GLOBSORT|EXECIGNORE|FIGNORE|FUNCNEST|HIST\w*|HOME|PS\d|PROMPT_\w+|TIMEFORMAT|TMOUT|TMPDIR|TEMP|TMP|POSIXLY_CORRECT|SHELL|OPT\w+|MAIL\w*|INPUTRC|COMP\w*|READLINE\w*|LD_\w+|DYLD_\w+|XDG_\w+|GIT_\w+|GH_\w+|\w*PAGER|LESS\w*|EDITOR|VISUAL|NODE_\w+|NPM_\w+|npm_\w+|PYTHON\w*|AWK\w*|RIPGREP\w*|GREP_\w+|GRAPHIFY\w*|auto_resume|histchars)$/
-const ordinary = (assignment: string) => !SPECIAL_VARS.test(assignment.split('=')[0]!)
+  /^(_|CURL_\w+|BROWSER|SSH_\w+|RANDOM|SRANDOM|SECONDS|LINENO|EPOCH\w*|EUID|UID|PPID|OLDPWD|PWD|DIRSTACK|GROUPS|FUNCNAME|BASH\w*|SHELLOPTS|ENV|IFS|PATH|CDPATH|GLOBIGNORE|GLOBSORT|EXECIGNORE|FIGNORE|FUNCNEST|HIST\w*|HOME|PS\d|PROMPT_\w+|TIMEFORMAT|TMOUT|TMPDIR|TEMP|TMP|POSIXLY_CORRECT|SHELL|OPT\w+|MAIL\w*|INPUTRC|COMP\w*|READLINE\w*|LD_\w+|DYLD_\w+|XDG_\w+|GIT_\w+|GH_\w+|\w*PAGER|LESS\w*|EDITOR|VISUAL|NODE_\w+|NPM_\w+|npm_\w+|PYTHON\w*|AWK\w*|RIPGREP\w*|GREP_\w+|GRAPHIFY\w*|auto_resume|histchars)$/
+const ordinary = (assignment: string) => {
+  const name = assignment.split('=')[0]!
+  return !SPECIAL_VARS.test(name) && !WINDOWS_VARS.test(name)
+}
 
 const nonOptions = (args: string[]) => args.filter(a => !a.startsWith('-') && !/^(\d+|0x[\da-f]+)$/i.test(a))
 
+// Not fetch: it runs the reference-transaction hook, and follows tags into refs/tags. Not help:
+// on Windows it starts the browser.
 const GIT_READS = new Set(
   (
     'status log diff show rev-parse ls-files blame grep cat-file ls-tree describe shortlog rev-list merge-base ' +
-    'for-each-ref show-ref check-ignore diff-tree name-rev count-objects help version'
+    'for-each-ref show-ref check-ignore diff-tree name-rev count-objects version range-diff'
   ).split(' '),
 )
 
 // Options of git's reads that write a file or run a command, as git takes their prefixes too.
-const GIT_DANGER = ['--output', '--open-files-in-pager', '--ext-diff', '--textconv', '--upload-pack']
+// --filters runs the smudge filter (git-lfs, in Git for Windows' own config) that the repo's
+// .gitattributes names; --show-signature runs gpg on any signed commit.
+const GIT_DANGER = ['--output', '--open-files-in-pager', '--ext-diff', '--textconv', '--filters', '--upload-pack', '--show-signature']
+
+// %G in a pretty format and %(signature) in a ref format run gpg as --show-signature does.
+const GIT_SIGNATURE = /%G|%\(signature/
+
+// A repository ls-remote or remote show contacts: a remote's name, a path, or a URL git reads
+// itself or through its http helper. host:path and ssh:// start ssh, <name>:: and any other
+// <scheme>:// start git-remote-<name>. A configured remote's own URL is the user's.
+const REMOTE = /^(?!-)([^:]*|[A-Za-z]:[\\/][^:]*|(https?|ftps?|git|file):\/\/.*)$/i
 
 // Options that only choose what a listing shows, for branch and tag.
 const LISTING = String.raw`-l|--list|-i|--ignore-case|--omit-empty|--no-column|--column(=[\w,]+)?|--(sort|format)=.*`
@@ -477,8 +632,9 @@ const gitReads = (args: string[]): boolean => {
   }
   const sub = args[i]
   const rest = args.slice(i + 1)
-  // -O opens matches in a pager it names, bundled or not: -iO'cmd'.
-  if (rest.some(a => /^-[a-zA-Z]*O/.test(a) || abbreviates(a, GIT_DANGER))) return false
+  // -O opens matches in a pager it names, bundled or not: -iO'cmd'. --help is `git help`,
+  // which starts the browser (the default on Windows) to show the page.
+  if (rest.some(a => /^-[a-zA-Z]*O/.test(a) || a === '--help' || abbreviates(a, GIT_DANGER) || GIT_SIGNATURE.test(a))) return false
   // With --list, the names that follow are patterns to match, not branches or tags to make.
   const listed = rest.some(a => a === '-l' || a === '--list')
   switch (sub) {
@@ -491,14 +647,13 @@ const gitReads = (args: string[]): boolean => {
     case 'tag':
       return rest.every(a => new RegExp(`^(-n\\d*|${LISTING})$`).test(a) || (listed && !a.startsWith('-')))
     case 'ls-remote':
-      // A transport named with :: may run a command.
-      return rest.every(
-        a =>
-          /^(-h|--heads|-t|--tags|-b|--branches|--refs|-q|--quiet|--exit-code|--get-url|--symref|--sort=.*)$/.test(a) ||
-          (!a.startsWith('-') && !a.includes('::')),
-      )
+      return rest.every(a => /^(-h|--heads|-t|--tags|-b|--branches|--refs|-q|--quiet|--exit-code|--get-url|--symref|--sort=.*)$/.test(a) || REMOTE.test(a))
     case 'remote':
-      return rest.every(a => /^(-v|--verbose)$/.test(a)) || /^(show|get-url)$/.test(rest[0] ?? '')
+      // show contacts each remote it names, as ls-remote does.
+      return (
+        rest.every(a => /^(-v|--verbose)$/.test(a)) ||
+        (/^(show|get-url)$/.test(rest[0] ?? '') && rest.slice(1).every(a => /^(-n|--push|--all)$/.test(a) || REMOTE.test(a)))
+      )
     case 'stash':
       return /^(list|show)$/.test(rest[0] ?? '')
     case 'config':
@@ -536,19 +691,23 @@ const ghApiReads = (args: string[]) => {
   return true
 }
 
-// Past its subcommand, a gh read takes names and options that only shape what it prints.
-const ghReads = (args: string[], dynamic: boolean[]) => {
-  if (dynamic[0] || dynamic[1]) return false
+// Past its subcommand, a gh read takes names and options that only shape what it prints, but
+// --web (-w, bundled or not) starts the browser instead. A word we cannot see may be --web,
+// unless it is the value of an option that takes one in every read, kept one word.
+const GH_VALUE = /^(-R|--repo|--json|-q|--jq|-t|--template|-L|--limit)$/
+const ghReads = (args: string[], dynamic: boolean[], bare: boolean[]) => {
   if (args[0] === 'api') return !dynamic.some(Boolean) && ghApiReads(args.slice(1))
+  for (let i = 0; i < args.length; i++) {
+    if (!dynamic[i] && GH_VALUE.test(args[i]!)) {
+      if (bare[++i]) return false
+    } else if (dynamic[i] || /^(--web(=|$)|-[a-zA-Z]*w)/.test(args[i]!)) return false
+  }
   return (
     args[0] === 'status' ||
-    (/^(pr|issue|run|repo|release|workflow|auth)$/.test(args[0] ?? '') && /^(view|list|diff|checks|status)$/.test(args[1] ?? ''))
+    (/^(pr|issue|run|repo|release|workflow|auth)$/.test(args[0] ?? '') && /^(view|list|diff|checks|status)$/.test(args[1] ?? '')) ||
+    (/^(variable|secret|label)$/.test(args[0] ?? '') && args[1] === 'list')
   )
 }
-
-// npm's reads print what the registry or the installed tree holds, and run no package scripts.
-const npmReads = (args: string[], dynamic: boolean[]) =>
-  !dynamic[0] && /^(view|v|info|show|ls|list|la|ll|outdated|explain|why|search|s|find)$/.test(args[0] ?? '')
 
 // graphify's queries read graph.json and print; build, update and the rest write it.
 const graphifyReads = (args: string[]) =>
@@ -557,6 +716,86 @@ const graphifyReads = (args: string[]) =>
 
 // --pre runs a program on each file, --hostname-bin runs one to name the host.
 const rgReads = (args: string[]) => !args.some(a => /^--(pre|hostname-bin)(=|$)/.test(a))
+
+// --version alone prints the version and runs nothing.
+const version = (args: string[], dynamic: boolean[]) => args.length === 1 && args[0] === '--version' && !dynamic[0]
+
+// curl reads when it only GETs to stdout. Flags it takes bundled (-fsSL), and the options that
+// take a value with the values they may have; null for any, even one we cannot see if it
+// stays one word. %output{f} in a -w format writes f, and -w @f reads the format from f.
+const CURL_FLAGS = /^(-[sSfLIivkG46q]+|--(silent|show-error|fail|location|head|include|verbose|insecure|compressed|http1\.1|http2))$/
+const CURL_SHORT: Record<string, string> = { A: 'user-agent', H: 'header', e: 'referer', m: 'max-time', X: 'request', o: 'output', D: 'dump-header', w: 'write-out' }
+const CURL_VALUES: Record<string, RegExp | null> = {
+  'user-agent': null,
+  header: null,
+  referer: null,
+  'max-time': null,
+  'connect-timeout': null,
+  retry: null,
+  'max-redirs': null,
+  request: /^(GET|HEAD)$/,
+  output: /^\/dev\/null$/,
+  'dump-header': /^(-|\/dev\/null)$/,
+  'write-out': /^(?!@)(?![\s\S]*output)/i,
+}
+const curlReads = (args: string[], dynamic: boolean[], bare: boolean[]) => {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    // A word we cannot see may be any option or address: only an option's value may be one.
+    if (dynamic[i]) return false
+    if (CURL_FLAGS.test(a)) continue
+    if (!a.startsWith('-')) {
+      if (/^https?:\/\//i.test(a)) continue
+      return false
+    }
+    let option: string | undefined = a.slice(2)
+    let value: string | undefined
+    if (!a.startsWith('--')) {
+      // Bundled flags may end in one that takes the rest of the word as its value.
+      const k = /^-[sSfLIivkG46q]*/.exec(a)![0].length
+      option = CURL_SHORT[a[k] ?? '']
+      if (a.length > k + 1) value = a.slice(k + 1)
+    }
+    if (option === undefined || !Object.hasOwn(CURL_VALUES, option)) return false
+    const allowed = CURL_VALUES[option]
+    if (value === undefined) {
+      if (++i >= args.length) return false
+      if (dynamic[i]) {
+        if (allowed !== null || bare[i]) return false
+        continue
+      }
+      value = args[i]!
+    }
+    if (allowed && !allowed.test(value)) return false
+  }
+  return true
+}
+
+// nslookup with no name to look up reads its commands from stdin, and some versions' ls writes
+// a file: only a lookup named on the line, and options of the form -name or -name=value.
+const nslookupReads = literal(args => {
+  const names = args.filter(a => !a.startsWith('-'))
+  return args.every(a => !a.startsWith('-') || /^-[A-Za-z0-9]+(=[\w.:-]*)?$/.test(a)) && names.length >= 1 && names.length <= 2
+})
+
+// ssh-keygen -l prints a key's fingerprint; every other mode makes or changes keys. The file
+// -f names may be any one word.
+const sshKeygenReads = (args: string[], dynamic: boolean[], bare: boolean[]) => {
+  let listed = false
+  let file = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (dynamic[i]) return false
+    if (a === '-l' || a === '-lf') listed = true
+    if (a === '-f' || a === '-lf') {
+      if (++i >= args.length || bare[i]) return false
+      file = true
+    } else if (a === '-E') {
+      if (dynamic[++i] || !/^(md5|sha256)$/.test(args[i] ?? '')) return false
+    } else if (a !== '-l' && a !== '-v') return false
+  }
+  return listed && file
+}
 
 // sed reads when its script only prints, deletes from the output or substitutes, with no w or e.
 const SED_OPTS = /^(-[nEsuzr]+|--(quiet|silent|regexp-extended|separate|unbuffered|null-data|posix|debug|sandbox))$/
@@ -824,15 +1063,26 @@ const BASH: Record<string, Rule> = {
   typeset: declareReads,
   readonly: declareReads,
   local: declareReads,
-  git: literal(gitReads),
+  git: (args, dynamic) => version(args, dynamic) || literal(gitReads)(args, dynamic),
   gh: ghReads,
-  npm: npmReads,
   graphify: literal(graphifyReads),
   rg: literal(rgReads),
+  // BSD base64 writes its output to the file -o names.
+  base64: literal(args => !args.some(a => /^-[a-zA-Z]*o/.test(a) || abbreviates(a, ['--output']))),
+  curl: curlReads,
+  nslookup: nslookupReads,
+  // Neither has an option that writes a file; dig -f reads its queries from one.
+  dig: literal(() => true),
+  host: literal(() => true),
+  'ssh-keygen': sshKeygenReads,
 }
+// Not npm: every launcher of it (npm, npm.cmd, npm.ps1) runs node_modules/npm/bin/npm-cli.js
+// under the prefix a project's .npmrc names, if there is one. Not pnpm: with another version
+// named in package.json's packageManager, it downloads that one.
+for (const name of 'bash sh node python python3'.split(' ')) BASH[name] = version
 for (const name of (
   'ls dir cat head tail grep egrep fgrep wc pwd echo which type stat du df cut tr jq diff cmp basename ' +
-  'dirname realpath readlink printenv uname whoami nl od md5sum sha1sum sha256sum true false cd pushd ' +
+  'dirname realpath readlink printenv uname whoami nl od md5sum sha1sum sha256sum true false : cd pushd ' +
   'popd sleep exit column comm seq rev paste join tac strings hexdump expand fold id groups locale'
 ).split(' '))
   BASH[name] = true
@@ -871,8 +1121,182 @@ const bashReads = ({ words, quoted, dynamic, bare, raw, piped }: Command): boole
   const [name = '', ...args] = w
   // A path runs that file, which may be the project's own script named like a reader.
   if (/[\\/]/.test(name) && !/^(\/usr)?(\/local)?\/bin\/[^/]+$/.test(name)) return false
-  const rule = BASH[name.split('/').pop()!.toLowerCase()]
+  const key = name.split('/').pop()!.toLowerCase()
+  const rule = Object.hasOwn(BASH, key) ? BASH[key] : undefined
   return rule === true || (rule !== undefined && rule(args, d.slice(1), b.slice(1)))
+}
+
+// Builtins that set the variables they name.
+const SETTERS = /^(declare|typeset|readonly|local|export|unset)$/
+const ASSIGNMENT = /^[A-Za-z_]\w*=/
+// A value that stays the same text where it stands in: no tilde, glob (extglob's included),
+// expansion or substitution.
+const PLAIN_VALUE = /^(?![\s\S]*([~*?[$`]|[@+!]\())/
+
+// The index of a command's first word past the shell grammar that guards it.
+const head = (c: Command) => {
+  let k = 0
+  while (k < c.words.length && grammar(c.words[k]!, c.quoted[k], c.piped)) k++
+  return k
+}
+
+// How deep each command sits in subshells, groups, conditions, loops and case bodies.
+const nesting = (commands: Command[]) => {
+  let depth = 0
+  return commands.map(c => {
+    const k = head(c)
+    for (let j = 0; j < k; j++) if (/^(if|while|until|\{)$/.test(c.words[j]!)) depth++
+    const first = c.quoted[k] ? '' : (c.words[k] ?? '')
+    if (/^(fi|done|esac|\})$/.test(first)) depth--
+    const inside = c.depth + depth
+    if (/^(for|case|select)$/.test(first)) depth++
+    return inside
+  })
+}
+
+// Assignments alone, in this shell, that run whenever the commands after them do.
+const settles = (c: Command, inside: number) =>
+  inside === 0 &&
+  head(c) === 0 &&
+  c.raw.every(r => ASSIGNMENT.test(r)) &&
+  /^(;|\n|&)?$/.test(c.before) &&
+  /^(;|\n|&&|\|\|)?$/.test(c.after)
+
+// The names whose value is known where it is used: those set only by assignments `settles`
+// takes, or by a single for loop. Any other assignment (a prefix, one in a body or a pipe) or
+// setter naming one leaves it unknown; a setter whose name we cannot see leaves every one so.
+const knowable = (commands: Command[], inside: number[]) => {
+  const loops = new Map<string, number>()
+  const others = new Set<string>()
+  for (const [i, c] of commands.entries()) {
+    const k = head(c)
+    if (!c.quoted[k] && c.words[k] === 'for') {
+      loops.set(c.words[k + 1] ?? '', (loops.get(c.words[k + 1] ?? '') ?? 0) + 1)
+      continue
+    }
+    let j = k
+    for (; j < c.words.length && ASSIGNMENT.test(c.raw[j]!); j++) if (!settles(c, inside[i]!)) others.add(c.words[j]!.split('=')[0]!)
+    if (c.dynamic[j] || !SETTERS.test(c.words[j] ?? '')) continue
+    for (const pieces of c.pieces.slice(j + 1)) {
+      let text = ''
+      for (const p of pieces) {
+        if (p.dynamic && !text.includes('=')) return () => false
+        text += p.text
+      }
+      const name = /^[A-Za-z_]\w*/.exec(text)
+      if (name) others.add(name[0])
+    }
+  }
+  return (name: string) => ordinary(name) && !others.has(name) && (loops.get(name) ?? 0) <= 1
+}
+
+// The command as bash runs it with the known values in place of their names. Unquoted, a value
+// splits at blanks. The words it makes are quoted, as bash takes no grammar or assignment from
+// them, and a setter's name is left unseen, as it would set a name we did not follow.
+const substitute = (c: Command, known: Map<string, string>): Command => {
+  const knows = (pieces: Piece[]) => pieces.some(p => p.name !== undefined && known.has(p.name))
+  if (!c.pieces.some(knows)) return c
+  const out: Command = { ...c, words: [], quoted: [], dynamic: [], bare: [], raw: [], pieces: [] }
+  const made: boolean[] = []
+  // Assignments before the command, and a setter's arguments, are assigned whole, unsplit.
+  let name = head(c)
+  while (name < c.words.length && ASSIGNMENT.test(c.raw[name]!)) name++
+  const setter = !c.dynamic[name] && SETTERS.test(c.words[name] ?? '')
+  c.pieces.forEach((pieces, k) => {
+    if (((k < name || setter) && ASSIGNMENT.test(c.raw[k]!)) || !knows(pieces)) {
+      out.words.push(c.words[k]!)
+      out.quoted.push(c.quoted[k]!)
+      out.dynamic.push(c.dynamic[k]!)
+      out.bare.push(c.bare[k]!)
+      out.raw.push(c.raw[k]!)
+      out.pieces.push(pieces)
+      made.push(false)
+      return
+    }
+    // `shown` is the word as globbing and brace expansion see it.
+    let word = ''
+    let shown = ''
+    let dynamic = false
+    let bare = false
+    let open = false
+    const end = () => {
+      if (!open) return
+      const expands = bashExpands(shown, word)
+      out.words.push(word)
+      out.quoted.push(true)
+      out.dynamic.push(dynamic || expands)
+      out.bare.push(bare || expands)
+      out.raw.push('\0'.repeat(word.length))
+      out.pieces.push([])
+      made.push(true)
+      word = shown = ''
+      dynamic = bare = open = false
+    }
+    for (const p of pieces) {
+      const value = p.name === undefined ? undefined : known.get(p.name)
+      if (value === undefined) {
+        word += p.text
+        shown += p.quoted ? '\0'.repeat(p.text.length) : p.text
+        dynamic ||= p.dynamic
+        bare ||= p.dynamic && !p.quoted
+        open = true
+      } else if (p.quoted) {
+        word += value
+        shown += '\0'.repeat(value.length)
+        open = true
+      } else
+        value.split(/[ \t\n]+/).forEach((part, n) => {
+          if (n) end()
+          word += part
+          shown += part
+          open ||= part !== ''
+        })
+    }
+    end()
+  })
+  let n = head(out)
+  while (n < out.words.length && ASSIGNMENT.test(out.raw[n]!)) n++
+  if (made[n] && SETTERS.test(out.words[n]!)) out.dynamic[n] = true
+  return out
+}
+
+// Reads every command in order, with the values that assignments and for loops give their
+// names. A loop's body is read once for each of its words; after it, its name is unknown. A
+// substitution's commands start from the values known where it stands, but for names they set.
+// Nested loops multiply: past `budget` commands read, it gives up.
+const listReads = (commands: Command[], outer = new Map<string, string>(), budget = { left: 10000 }): boolean => {
+  const inside = nesting(commands)
+  const knows = knowable(commands, inside)
+  const run = (from: number, to: number, known: Map<string, string>): boolean => {
+    for (let i = from; i < to; i++) {
+      if (--budget.left < 0) return false
+      const c = substitute(commands[i]!, known)
+      // Assignments run left to right, so a substitution in one may see a value set before it.
+      const before = new Map(known)
+      for (let n = head(c); n < c.words.length && ASSIGNMENT.test(c.raw[n]!); n++) before.delete(c.words[n]!.split('=')[0]!)
+      if (!bashReads(c) || !c.subs.every(sub => listReads(sub, before, budget))) return false
+      const k = head(c)
+      if (!c.quoted[k] && c.words[k] === 'for') {
+        let end = i + 1
+        while (end < to && inside[end]! > inside[i]!) end++
+        const name = c.words[k + 1]!
+        const words = c.words.slice(k + 3)
+        known.delete(name)
+        const listed = c.words[k + 2] === 'in' && words.length > 0 && knows(name) && words.every((w, n) => !c.dynamic[k + 3 + n] && PLAIN_VALUE.test(w))
+        if (listed ? !words.every(w => run(i + 1, end, new Map(known).set(name, w))) : !run(i + 1, end, known)) return false
+        i = end - 1
+      } else if (settles(c, inside[i]!)) {
+        c.words.forEach((w, n) => {
+          const name = w.slice(0, w.indexOf('='))
+          const value = w.slice(w.indexOf('=') + 1)
+          if (knows(name) && !c.dynamic[n] && PLAIN_VALUE.test(value)) known.set(name, value)
+          else known.delete(name)
+        })
+      }
+    }
+    return true
+  }
+  return run(0, commands.length, new Map([...outer].filter(([name]) => knows(name))))
 }
 
 const foreachObjectReads = literal(args => args.every(a => /^-(begin|process|end)$/i.test(a)))
@@ -880,7 +1304,6 @@ const foreachObjectReads = literal(args => args.every(a => /^-(begin|process|end
 const PWSH: Record<string, Rule> = {
   git: literal(gitReads),
   gh: ghReads,
-  npm: npmReads,
   graphify: literal(graphifyReads),
   rg: literal(rgReads),
   // Script blocks are read as commands of their own; -MemberName (or a bare name) calls a
@@ -939,7 +1362,7 @@ const UNCHECKED_AS = /(^|[^\w-])-as(?![\w-])(?!\s*\[)/i
 
 // Programs PowerShell starts as processes. Windows PowerShell drops an empty argument to one,
 // and splits an argument holding a quote or ending in a backslash, so git may get other words.
-const NATIVE = /^(git|gh|npm|graphify|rg|findstr|sort)$/i
+const NATIVE = /^(git|gh|graphify|rg|findstr|sort)$/i
 
 const pwshReads = (words: string[], quoted: boolean[], dynamic: boolean[], bare: boolean[], raw: string[], piped = false): boolean => {
   if (!words.length) return true
@@ -991,7 +1414,7 @@ const pwshReads = (words: string[], quoted: boolean[], dynamic: boolean[], bare:
   if (NATIVE.test(first) && args.some(a => a.includes('"') || a.endsWith('\\'))) return false
   // After a |, foreach is ForEach-Object, and foreach ('Delete') calls Delete on each item.
   if (piped && first.toLowerCase() === 'foreach') return foreachObjectReads(args, dynamic.slice(1))
-  const rule = PWSH[first.toLowerCase()]
+  const rule = Object.hasOwn(PWSH, first.toLowerCase()) ? PWSH[first.toLowerCase()] : undefined
   return rule === true || (rule !== undefined && rule(args, dynamic.slice(1), bare.slice(1)))
 }
 
@@ -999,5 +1422,6 @@ const pwshReads = (words: string[], quoted: boolean[], dynamic: boolean[], bare:
 export const mayWrite = (command: string, shell: Shell): boolean => {
   const commands = shell === 'bash' ? bashCommands(command) : pwshCommands(command)
   if (!commands) return true
-  return commands.some(c => !(shell === 'bash' ? bashReads(c) : pwshReads(c.words, c.quoted, c.dynamic, c.bare, c.raw, c.piped)))
+  if (shell === 'bash') return !listReads(commands)
+  return commands.some(c => !pwshReads(c.words, c.quoted, c.dynamic, c.bare, c.raw, c.piped))
 }
